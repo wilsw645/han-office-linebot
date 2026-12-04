@@ -6,6 +6,7 @@ const line = require('@line/bot-sdk');
 const { GoogleGenAI } = require('@google/genai');
 const fs = require('fs');
 const path = require('path');
+const { AsyncLocalStorage } = require('async_hooks');
 
 // ---------------------------------------------------------------------------
 // 設定
@@ -17,8 +18,9 @@ const {
   PHOTO_BASE_URL,  // 例：https://hanoffice.up.railway.app
   GEMINI_API_KEY,
 } = process.env;
-// 模型下線時只要在 Railway 改 GEMINI_MODEL 變數即可，不用改程式
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+// 依序嘗試的模型（逗號分隔）。模型下線或太慢時，在 Railway 改 GEMINI_MODEL 變數即可，不用改程式
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.8-flash';
+const GEMINI_MODELS = GEMINI_MODEL.split(',').map(m => m.trim()).filter(Boolean);
 
 for (const [name, value] of Object.entries({
   LINE_CHANNEL_ACCESS_TOKEN, LINE_CHANNEL_SECRET, PHOTO_API_URL, PHOTO_BASE_URL, GEMINI_API_KEY,
@@ -95,25 +97,45 @@ function photoMessage(photo) {
 }
 
 function reply(event, messages) {
-  return lineClient.replyMessage({
-    replyToken: event.replyToken,
-    messages: Array.isArray(messages) ? messages : [messages],
-  });
+  const list = Array.isArray(messages) ? messages : [messages];
+  console.log(`Replying: ${list.map(m => (m.type === 'text' ? `text "${m.text.slice(0, 40)}"` : m.type)).join(' + ')}`);
+  return lineClient.replyMessage({ replyToken: event.replyToken, messages: list });
 }
 const text = (t) => ({ type: 'text', text: String(t).slice(0, 5000) });
 
-async function askGemini(prompt, retries = 2) {
-  try {
-    const result = await ai.models.generateContent({ model: GEMINI_MODEL, contents: prompt });
-    return (result.text || '').trim();
-  } catch (err) {
-    // 503（模型忙碌）/ 429（流量限制）通常是暫時的，稍等再試
-    if (retries > 0 && /\b(503|429)\b|UNAVAILABLE|RESOURCE_EXHAUSTED/.test(err.message || '')) {
-      await new Promise(r => setTimeout(r, 1500));
-      return askGemini(prompt, retries - 1);
+/**
+ * 呼叫 Gemini：依序嘗試 GEMINI_MODELS，每次最多等 GEMINI_CALL_TIMEOUT_MS；
+ * 模型忙碌（503/429）或逾時就換下一個。
+ * 每則 LINE 訊息有總時間上限（eventBudget），超過就放棄，讓呼叫端回固定訊息，
+ * 避免 LINE 的回覆期限過了而完全沒回應。
+ */
+const GEMINI_CALL_TIMEOUT_MS = 8000;
+const EVENT_BUDGET_MS = 40000;
+const eventBudget = new AsyncLocalStorage();
+
+async function askGemini(prompt) {
+  const deadline = eventBudget.getStore()?.deadline ?? Date.now() + EVENT_BUDGET_MS;
+  let lastError = new Error('No Gemini model available');
+  for (let round = 0; round < 2; round++) {
+    for (const model of GEMINI_MODELS) {
+      const remaining = deadline - Date.now();
+      if (remaining < 1500) throw new Error(`Gemini time budget exhausted (${lastError.message})`);
+      const started = Date.now();
+      try {
+        const result = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: { abortSignal: AbortSignal.timeout(Math.min(GEMINI_CALL_TIMEOUT_MS, remaining)) },
+        });
+        console.log(`Gemini ${model} answered in ${Date.now() - started}ms`);
+        return (result.text || '').trim();
+      } catch (err) {
+        lastError = err;
+        console.warn(`Gemini ${model} failed after ${Date.now() - started}ms: ${String(err.message).slice(0, 120)}`);
+      }
     }
-    throw err;
   }
+  throw lastError;
 }
 
 function describeSource(source) {
@@ -318,7 +340,8 @@ app.get('/healthz', (req, res) => res.json({ ok: true }));
 app.post('/webhook', line.middleware({ channelSecret: LINE_CHANNEL_SECRET }), async (req, res) => {
   // 先回 200 給 LINE，避免處理時間太長被判定逾時
   res.status(200).end();
-  const results = await Promise.allSettled(req.body.events.map(handleEvent));
+  const results = await Promise.allSettled(req.body.events.map(event =>
+    eventBudget.run({ deadline: Date.now() + EVENT_BUDGET_MS }, () => handleEvent(event))));
   for (const r of results) {
     if (r.status === 'rejected') console.error('Event handling failed:', r.reason?.message || r.reason);
   }
