@@ -43,7 +43,7 @@ for (const [name, value] of Object.entries({
     process.exit(1);
   }
 }
-const photoBaseUrl = PHOTO_BASE_URL.replace(/\/+$/, '').replace(/^http:\/\//, 'https://');
+const photoBaseUrl = PHOTO_BASE_URL.replace(/\/+$/, '').replace(/^http:\/\/(?!localhost|127\.)/, 'https://'); // LINE 只接受 https（本機測試除外）
 
 const lineClient = new line.messagingApi.MessagingApiClient({ channelAccessToken: LINE_CHANNEL_ACCESS_TOKEN });
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
@@ -122,6 +122,47 @@ function hbdVideoMessage() {
     originalContentUrl: `${photoBaseUrl}/media/hbd.mp4`,
     previewImageUrl: `${photoBaseUrl}/media/hbd-preview.jpg`,
   };
+}
+
+/** 取得使用者的 LINE 名稱（私訊、群組、聊天室各用不同 API） */
+async function displayNameOf(source) {
+  try {
+    if (source.type === 'group') return (await lineClient.getGroupMemberProfile(source.groupId, source.userId)).displayName;
+    if (source.type === 'room') return (await lineClient.getRoomMemberProfile(source.roomId, source.userId)).displayName;
+    return (await lineClient.getProfile(source.userId)).displayName;
+  } catch (err) {
+    console.warn('Profile lookup failed:', err.message);
+    return '';
+  }
+}
+
+/** 會員卡：照片網站負責發號碼、畫卡片，這裡拿到網址後當圖片傳出去 */
+async function memberCardMessage(source) {
+  if (!source.userId) return null;
+  const res = await fetch(new URL('/api/members/card', photoBaseUrl), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': SEARCH_API_KEY || '' },
+    body: JSON.stringify({ userId: source.userId, displayName: await displayNameOf(source) }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`Member card API responded ${res.status}`);
+  const card = await res.json();
+  console.log(`Member card ${card.serialText} for ${describeSource(source)}`);
+  return {
+    type: 'image',
+    originalContentUrl: new URL(card.imageUrl, photoBaseUrl).href,
+    previewImageUrl: new URL(card.previewUrl, photoBaseUrl).href,
+  };
+}
+
+async function handleMemberCard(event) {
+  try {
+    const card = await memberCardMessage(event.source);
+    if (card) return reply(event, card);
+  } catch (err) {
+    console.error('Member card failed:', err.message);
+  }
+  return reply(event, text('會員卡印表機卡紙了，等一下再試試看好不好？'));
 }
 
 function photoMessage(photo) {
@@ -367,7 +408,14 @@ async function handleEvent(event) {
   // 加好友（或解除封鎖）→ 傳生日影片
   if (event.type === 'follow') {
     console.log(`Follow from ${describeSource(event.source)}`);
-    return reply(event, hbdVideoMessage());
+    const messages = [hbdVideoMessage()];
+    try {
+      const card = await memberCardMessage(event.source);
+      if (card) messages.push(text('歡迎加入！這是你的院長室會員卡 👇'), card);
+    } catch (err) {
+      console.error('Member card on follow failed:', err.message);
+    }
+    return reply(event, messages);
   }
   if (event.type !== 'message' || event.message.type !== 'text') return null;
   if (!['user', 'group', 'room'].includes(event.source.type)) return null;
@@ -390,6 +438,9 @@ async function handleEvent(event) {
     return reply(event, text(pickRandom(koreanYuQuotes)));
   }
 
+  if (/^院長[，,\s]*會員卡$/.test(messageText) || (mentionedBot && messageText === '會員卡')) {
+    return handleMemberCard(event);
+  }
   if (/^院長[，,\s]*hbd[!！]*$/i.test(messageText) || (mentionedBot && /^hbd[!！]*$/i.test(messageText))) {
     return reply(event, hbdVideoMessage());
   }
