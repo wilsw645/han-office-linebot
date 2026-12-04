@@ -21,6 +21,12 @@ const {
 // 依序嘗試的模型（逗號分隔）。模型下線或太慢時，在 Railway 改 GEMINI_MODEL 變數即可，不用改程式
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.8-flash';
 const GEMINI_MODELS = GEMINI_MODEL.split(',').map(m => m.trim()).filter(Boolean);
+// 照片網站語意搜尋的金鑰（Railway 上參照 hanoffice 的 SEARCH_API_KEY）
+const SEARCH_API_KEY = process.env.SEARCH_API_KEY || '';
+// 語意相關度門檻：最相關的圖低於這個分數，就不回圖、只回一句話
+const MATCH_THRESHOLD = Number(process.env.MATCH_THRESHOLD) || 0.62;
+// 回圖時要不要另外配一句院長口吻的話
+const CAPTIONS_ENABLED = process.env.BOT_CAPTIONS !== 'off';
 
 for (const [name, value] of Object.entries({
   LINE_CHANNEL_ACCESS_TOKEN, LINE_CHANNEL_SECRET, PHOTO_API_URL, PHOTO_BASE_URL, GEMINI_API_KEY,
@@ -142,16 +148,109 @@ function describeSource(source) {
   return `${source.type}/${source.userId || source.groupId || source.roomId}`;
 }
 
-/** 依序用關鍵字搜尋，回傳第一個找得到的照片清單。 */
-async function searchByKeywords(keywords) {
-  for (const keyword of keywords) {
-    const photos = await fetchPhotosSafe(keyword);
-    if (photos.length > 0) {
-      console.log(`Found ${photos.length} photos for keyword "${keyword}".`);
-      return photos;
-    }
+/**
+ * 語意搜尋照片網站：回傳 { mode, results }，失敗回 null。
+ * mode = 'semantic'：results 依相關度排序，每張有 score（約 0.5 無關、0.65 以上很貼切）
+ * mode = 'keyword'：語意搜尋暫時不能用，只有字面命中的結果
+ */
+async function searchPhotos(query) {
+  try {
+    const url = new URL('/api/search', photoBaseUrl);
+    url.searchParams.set('q', query);
+    url.searchParams.set('k', '5');
+    const res = await fetch(url, {
+      headers: SEARCH_API_KEY ? { 'x-api-key': SEARCH_API_KEY } : {},
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`Search API responded ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    console.error(`Search failed for "${query}":`, err.message);
+    return null;
   }
-  return [];
+}
+
+/**
+ * 找出適合回覆的照片候選。
+ * 語意搜尋：最高分要過門檻，再從跟最高分差不多的前幾張裡隨機挑，避免每次都同一張。
+ * 語意搜尋不能用時，退回原本的字面標籤搜尋。
+ */
+async function findPhotos(query) {
+  const found = await searchPhotos(query);
+  if (found && found.mode === 'semantic') {
+    const top = found.results[0];
+    if (!top || top.score < MATCH_THRESHOLD) {
+      console.log(`No good match for "${query}" (best ${top ? top.score : '-'} < ${MATCH_THRESHOLD}).`);
+      return [];
+    }
+    const pool = found.results.filter(r => r.score >= top.score - 0.03).slice(0, 3);
+    console.log(`Matched "${query}": ${pool.map(r => `#${r.id}(${r.score})`).join(' ')}`);
+    return pool;
+  }
+  if (found && found.results.length) return found.results;
+  return fetchPhotosSafe(query);
+}
+
+/** 請 Gemini 幫挑好的圖配一句院長口吻的話；失敗回空字串（只送圖）。 */
+async function captionFor(userText, photo) {
+  if (!CAPTIONS_ENABLED) return '';
+  const tags = (() => {
+    try { return [...JSON.parse(photo.tags || '[]'), ...JSON.parse(photo.ai_tags || '[]')]; } catch { return []; }
+  })();
+  const about = [
+    photo.ai_text ? `圖上字幕：「${photo.ai_text}」` : '',
+    photo.ai_description ? `畫面：${photo.ai_description}` : '',
+    tags.length ? `標籤：${[...new Set(tags)].join('、')}` : '',
+  ].filter(Boolean).join('\n');
+  const prompt = `你是一個模仿中華民國立法院長韓國瑜的聊天機器人。使用者傳了一句話，系統已經挑好一張院長的照片會自動附上，你只需要寫一句搭配的文字。
+
+【韓國瑜語錄範例，學習語氣和用詞】：
+${koreanYuQuotesString}
+
+【使用者說】：
+"${userText}"
+
+【系統挑好的照片內容】：
+${about || '（沒有說明）'}
+
+【指示】：
+1. 寫一句搭配這張圖、回應使用者的話，要像韓國瑜會說的，幽默、接地氣。
+2. 可以呼應圖片內容，但不要照抄圖上字幕。
+3. 30 個字以內，只回傳這一句純文字，不要加引號、說明、網址、Markdown 或圖片語法。
+4. 絕對不要說「莫非」。`;
+  try {
+    const caption = (await askGemini(prompt)).replace(/^["「『]|["」』]$/g, '').trim();
+    // 模型偶爾會自己編圖片網址或 Markdown，這種就不要，只送圖
+    if (!caption || /https?:|!\[|\]\(|www\./i.test(caption) || caption.length > 120) return '';
+    return caption;
+  } catch (err) {
+    console.error('Caption failed:', err.message);
+    return '';
+  }
+}
+
+/** 回覆：找得到圖就「圖 + 配文」，找不到就用院長口吻回一句話。 */
+async function respondTo(event, query, { recall = false } = {}) {
+  const photos = await findPhotos(query);
+  if (photos.length > 0) {
+    const photo = pickRandom(photos);
+    const messages = [photoMessage(photo)];
+    if (recall) {
+      messages.push(text(RECALL_TEXT));
+    } else {
+      const caption = await captionFor(query, photo);
+      if (caption) messages.push(text(caption));
+    }
+    return reply(event, messages);
+  }
+
+  try {
+    const answer = await hanStyleResponse('使用者訊息', query);
+    if (answer) return reply(event, text(answer));
+  } catch (err) {
+    console.error(`Gemini response failed for "${query}":`, err.message);
+  }
+  return reply(event, text(`院長沒有在跟你${query}的啦！`));
 }
 
 /** 用 Gemini 模仿院長風格回一句話。 */
@@ -191,110 +290,6 @@ async function handleHello(event) {
   }
 }
 
-// 「院長，XX」/「院長 XX」：用標籤找照片，找不到就請 Gemini 擴展關鍵字，再找不到就請 Gemini 回一句話
-async function handleTagSearch(event, tag) {
-  let photos;
-  try {
-    photos = await fetchPhotos(tag);
-  } catch (err) {
-    console.error(`Error searching tag "${tag}":`, err.message);
-    return reply(event, text(err.status
-      ? `抱歉，搜尋標籤「${tag}」時無法從圖片庫取得資料。`
-      : `抱歉，搜尋標籤「${tag}」時無法連線到圖片庫。`));
-  }
-
-  if (photos.length === 0) {
-    console.log(`No photos for tag "${tag}". Trying Gemini keyword expansion.`);
-    let keywords = [];
-    try {
-      const geminiText = await askGemini(`你是一個關鍵字擴展助手。請分析以下使用者輸入的【搜尋詞彙】。
-
-任務：
-1.  判斷【搜尋詞彙】是單一詞彙還是句子。
-2.  **如果是單一詞彙**：將其擴展成最多三個語義相近或相關的【繁體中文】詞彙。
-3.  **如果是句子**：先提取句子中的核心關鍵字（最多3個），然後將這些核心關鍵字擴展成最多共三個語義相近或相關的【繁體中文】詞彙。
-4.  最終目標是產生一個適合用於搜尋圖片標籤的關鍵字列表。
-
-【重要指示】：
-1.  **只回傳**用逗號分隔的最終關鍵字列表（最多三個）。
-2.  **絕對不要**包含任何說明文字、引號、或其他非關鍵字內容。
-3.  **絕對不要**包含「韓國瑜」或任何不當詞彙。
-4.  **必須**只使用【繁體中文】和數字。
-5.  擴展的詞彙應盡可能具體，適合圖片搜尋。
-6.  每個關鍵字長度在1-6個字之間。
-7.  避免過於抽象或模糊的詞彙。
-8.  避免包含標點符號。
-9.  **嚴格限制**：無論如何都不能超過三個關鍵字。
-
-【搜尋詞彙】：
-"${tag}"`);
-      keywords = geminiText
-        .split(/[,，、]/)
-        .map(k => k.trim())
-        .filter(k => k.length >= 1 && k.length <= 6 && !k.includes('韓國瑜') && /^[一-龥0-9]+$/.test(k))
-        .slice(0, 3);
-      console.log(`Gemini keywords for "${tag}": ${keywords.join(', ') || '(none)'}`);
-    } catch (err) {
-      console.error(`Gemini keyword expansion failed for "${tag}":`, err.message);
-    }
-    photos = await searchByKeywords(keywords);
-  }
-
-  if (photos.length > 0) {
-    const messages = [photoMessage(pickRandom(photos))];
-    if (tag === '罷免') messages.push(text(RECALL_TEXT));
-    return reply(event, messages);
-  }
-
-  try {
-    const answer = await hanStyleResponse('使用者提到的主題', tag);
-    if (answer) return reply(event, text(answer));
-  } catch (err) {
-    console.error(`Gemini response failed for "${tag}":`, err.message);
-  }
-  return reply(event, text(`院長沒有在跟你${tag}的啦！`));
-}
-
-// 一對一聊天的其他訊息：先直接當標籤找，再請 Gemini 找關鍵字，最後請 Gemini 回一句話
-async function handleDirectMessage(event, messageText) {
-  let photos = await fetchPhotosSafe(messageText);
-
-  if (photos.length === 0) {
-    let keywords = [];
-    try {
-      const geminiText = await askGemini(`你是一個模仿韓國瑜的聊天機器人。請先理解以下使用者訊息的含義，思考一個直覺上韓國瑜會使用的風格的回應，但不用以高雄市長的角色回覆（不需要輸出回應本身），然後根據你思考的回應，提取最多十個最適合用來搜尋相關圖片的【繁體中文】關鍵字。
-
-【重要指示】：
-1.  **只回傳**用逗號分隔的關鍵字列表，例如：「關鍵字1,關鍵字2,關鍵字3,關鍵字4,關鍵字5,關鍵字6,關鍵字7,關鍵字8,關鍵字9,關鍵字10」。
-2.  **絕對不要**包含任何說明文字、引號、或其他非關鍵字內容。
-3.  **絕對不要**包含「韓國瑜」這個關鍵字。
-4.  **必須**只使用【繁體中文】。
-
-使用者訊息：
-"${messageText}"`);
-      keywords = geminiText
-        .split(/[,，、]/)
-        .map(k => k.trim())
-        .filter(k => k && k !== '韓國瑜')
-        .slice(0, 10);
-      console.log(`Gemini keywords for message: ${keywords.join(', ') || '(none)'}`);
-    } catch (err) {
-      console.error('Gemini keyword extraction failed:', err.message);
-    }
-    photos = await searchByKeywords(keywords);
-  }
-
-  if (photos.length > 0) return reply(event, photoMessage(pickRandom(photos)));
-
-  try {
-    const answer = await hanStyleResponse('使用者訊息', messageText);
-    if (answer) return reply(event, text(answer));
-  } catch (err) {
-    console.error('Gemini response failed for message:', err.message);
-  }
-  return reply(event, text(`院長沒有在跟你${messageText}的啦！`));
-}
-
 async function handleEvent(event) {
   if (event.type !== 'message' || event.message.type !== 'text') return null;
   if (!['user', 'group', 'room'].includes(event.source.type)) return null;
@@ -321,10 +316,10 @@ async function handleEvent(event) {
   if (messageText.startsWith('院長，') || messageText.startsWith('院長 ')) {
     tag = messageText.substring(3).trim();
   }
-  if (tag) return handleTagSearch(event, tag);
+  if (tag) return respondTo(event, tag, { recall: tag === '罷免' });
 
   // 私訊、或在群組裡 @院長 → 找照片 / 用院長口吻回；群組裡其他閒聊不回
-  if (event.source.type === 'user' || mentionedBot) return handleDirectMessage(event, messageText);
+  if (event.source.type === 'user' || mentionedBot) return respondTo(event, messageText);
   return null;
 }
 
