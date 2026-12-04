@@ -318,7 +318,11 @@ async function handleHello(event) {
   try {
     const photos = await fetchPhotos();
     if (photos.length === 0) return reply(event, text('院長這邊現在沒有照片啦！'));
-    return reply(event, photoMessage(pickRandom(photos)));
+    const photo = pickRandom(photos);
+    const messages = [photoMessage(photo)];
+    const caption = await captionFor('院長好', photo); // AI 失敗就只送圖
+    if (caption) messages.push(text(caption));
+    return reply(event, messages);
   } catch (err) {
     console.error('Error processing "院長好":', err.message);
     return reply(event, text(err.status ? '抱歉，無法從圖片庫取得資料。' : '抱歉，無法連線到圖片庫。'));
