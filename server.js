@@ -21,6 +21,13 @@ const {
 // 依序嘗試的模型（逗號分隔）。模型下線或太慢時，在 Railway 改 GEMINI_MODEL 變數即可，不用改程式
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.8-flash';
 const GEMINI_MODELS = GEMINI_MODEL.split(',').map(m => m.trim()).filter(Boolean);
+
+// 備援：Gemini 全部失敗時改用開源模型（任何 OpenAI 相容 API，預設 Groq 免費方案）
+// 設定 FALLBACK_API_KEY 才會啟用；換服務商就改 FALLBACK_API_URL / FALLBACK_MODEL
+const FALLBACK_API_KEY = process.env.FALLBACK_API_KEY || '';
+const FALLBACK_API_URL = process.env.FALLBACK_API_URL || 'https://api.groq.com/openai/v1/chat/completions';
+const FALLBACK_MODELS = (process.env.FALLBACK_MODEL || 'qwen/qwen3.8-27b')
+  .split(',').map(m => m.trim()).filter(Boolean);
 // 照片網站語意搜尋的金鑰（Railway 上參照 hanoffice 的 SEARCH_API_KEY）
 const SEARCH_API_KEY = process.env.SEARCH_API_KEY || '';
 // 語意相關度門檻：最相關的圖低於這個分數，就不回圖、只回一句話
@@ -119,25 +126,59 @@ const GEMINI_CALL_TIMEOUT_MS = 8000;
 const EVENT_BUDGET_MS = 40000;
 const eventBudget = new AsyncLocalStorage();
 
+async function callGemini(model, prompt, signal) {
+  const result = await ai.models.generateContent({ model, contents: prompt, config: { abortSignal: signal } });
+  return (result.text || '').trim();
+}
+
+const toTaiwanChinese = require('opencc-js').Converter({ from: 'cn', to: 'twp' });
+
+async function callFallback(model, prompt, signal) {
+  const res = await fetch(FALLBACK_API_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${FALLBACK_API_KEY}` },
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: 'system', content: '一律使用台灣繁體中文回答，不要用簡體字。只輸出要給使用者看的內容。' },
+        { role: 'user', content: prompt },
+      ],
+      temperature: 0.9,
+      max_tokens: 400,
+    }),
+    signal,
+  });
+  if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 100)}`);
+  const json = await res.json();
+  const out = String(json.choices?.[0]?.message?.content || '');
+  const clean = out.replace(/<think>[\s\S]*?<\/think>/g, '').trim(); // 有些推理模型會附思考過程
+  return toTaiwanChinese(clean); // 開源模型偶爾混入簡體字，統一轉成台灣用字
+}
+
+// 嘗試順序：Gemini 各模型 → 開源備援模型
+const AI_PROVIDERS = [
+  ...GEMINI_MODELS.map(model => ({ name: `Gemini ${model}`, call: (p, sig) => callGemini(model, p, sig) })),
+  ...(FALLBACK_API_KEY
+    ? FALLBACK_MODELS.map(model => ({ name: `Fallback ${model}`, call: (p, sig) => callFallback(model, p, sig) }))
+    : []),
+];
+
 async function askGemini(prompt) {
   const deadline = eventBudget.getStore()?.deadline ?? Date.now() + EVENT_BUDGET_MS;
-  let lastError = new Error('No Gemini model available');
+  let lastError = new Error('No AI model available');
   for (let round = 0; round < 2; round++) {
-    for (const model of GEMINI_MODELS) {
+    for (const provider of AI_PROVIDERS) {
       const remaining = deadline - Date.now();
-      if (remaining < 1500) throw new Error(`Gemini time budget exhausted (${lastError.message})`);
+      if (remaining < 1500) throw new Error(`AI time budget exhausted (${lastError.message})`);
       const started = Date.now();
       try {
-        const result = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: { abortSignal: AbortSignal.timeout(Math.min(GEMINI_CALL_TIMEOUT_MS, remaining)) },
-        });
-        console.log(`Gemini ${model} answered in ${Date.now() - started}ms`);
-        return (result.text || '').trim();
+        const answer = await provider.call(prompt, AbortSignal.timeout(Math.min(GEMINI_CALL_TIMEOUT_MS, remaining)));
+        if (!answer) throw new Error('empty answer');
+        console.log(`${provider.name} answered in ${Date.now() - started}ms`);
+        return answer;
       } catch (err) {
         lastError = err;
-        console.warn(`Gemini ${model} failed after ${Date.now() - started}ms: ${String(err.message).slice(0, 120)}`);
+        console.warn(`${provider.name} failed after ${Date.now() - started}ms: ${String(err.message).slice(0, 120)}`);
       }
     }
   }
@@ -354,5 +395,6 @@ app.use((err, req, res, next) => {
 const port = process.env.PORT || 3001;
 app.listen(port, '0.0.0.0', () => {
   console.log(`LINE bot listening on 0.0.0.0:${port} (Gemini model: ${GEMINI_MODEL})`);
+  console.log(FALLBACK_API_KEY ? `Fallback models: ${FALLBACK_MODELS.join(', ')} via ${new URL(FALLBACK_API_URL).host}` : 'Fallback model: not configured (FALLBACK_API_KEY not set)');
   console.log(`Webhook path: /webhook  ·  Photo API: ${PHOTO_API_URL}`);
 });
