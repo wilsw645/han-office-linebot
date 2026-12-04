@@ -115,6 +115,15 @@ async function fetchPhotosSafe(search) {
  * 把照片變成 LINE 圖片訊息。
  * 一律走照片網站的 /thumb 轉成 JPEG：LINE 原圖上限 10MB、預覽圖上限 1MB，且不支援 webp。
  */
+// 生日影片：加好友時自動傳，打「院長 HBD」再傳一次（檔案放在照片網站的 /media）
+function hbdVideoMessage() {
+  return {
+    type: 'video',
+    originalContentUrl: `${photoBaseUrl}/media/hbd.mp4`,
+    previewImageUrl: `${photoBaseUrl}/media/hbd-preview.jpg`,
+  };
+}
+
 function photoMessage(photo) {
   const name = encodeURIComponent(photo.filename);
   return {
@@ -355,6 +364,11 @@ async function handleHello(event) {
 }
 
 async function handleEvent(event) {
+  // 加好友（或解除封鎖）→ 傳生日影片
+  if (event.type === 'follow') {
+    console.log(`Follow from ${describeSource(event.source)}`);
+    return reply(event, hbdVideoMessage());
+  }
   if (event.type !== 'message' || event.message.type !== 'text') return null;
   if (!['user', 'group', 'room'].includes(event.source.type)) return null;
 
@@ -374,6 +388,10 @@ async function handleEvent(event) {
   if (messageText === '院長好' || (mentionedBot && !messageText)) return handleHello(event);
   if (messageText === '院長，金句' || messageText === '院長，語錄') {
     return reply(event, text(pickRandom(koreanYuQuotes)));
+  }
+
+  if (/^院長[，,\s]*hbd[!！]*$/i.test(messageText) || (mentionedBot && /^hbd[!！]*$/i.test(messageText))) {
+    return reply(event, hbdVideoMessage());
   }
 
   let tag = null;
