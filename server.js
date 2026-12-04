@@ -65,8 +65,6 @@ if (koreanYuQuotesString.length > 1500) koreanYuQuotesString = koreanYuQuotesStr
 
 const pickRandom = (list) => list[Math.floor(Math.random() * list.length)];
 
-const RECALL_TEXT = `人家都說好東西要跟好朋友分享，我體驗過被罷免的感覺，這是一種孤單的感受，就像生日自己吃蛋糕，不好，孤單，寂寞，太邊緣。\n因此，我們要懂得分享，分享被罷免的經驗給同黨的同志，所以各位國人同胞，要讓我們國民黨的立委們，跟我一樣，有著被罷免的美好經驗，請一定要站出來連署，讓我們國民黨的立委們，一起享受被罷免的好滋味！\n\n立刻參與二階段罷免連署！\nhttps://babababa.tw/\n\n最新罷免進度：\nhttps://amaochen0110.github.io/Unseat/`;
-
 // ---------------------------------------------------------------------------
 // 工具函式
 // ---------------------------------------------------------------------------
@@ -271,17 +269,13 @@ ${about || '（沒有說明）'}
 }
 
 /** 回覆：找得到圖就「圖 + 配文」，找不到就用院長口吻回一句話。 */
-async function respondTo(event, query, { recall = false } = {}) {
+async function respondTo(event, query) {
   const photos = await findPhotos(query);
   if (photos.length > 0) {
     const photo = pickRandom(photos);
     const messages = [photoMessage(photo)];
-    if (recall) {
-      messages.push(text(RECALL_TEXT));
-    } else {
-      const caption = await captionFor(query, photo);
-      if (caption) messages.push(text(caption));
-    }
+    const caption = await captionFor(query, photo);
+    if (caption) messages.push(text(caption));
     return reply(event, messages);
   }
 
@@ -357,7 +351,7 @@ async function handleEvent(event) {
   if (messageText.startsWith('院長，') || messageText.startsWith('院長 ')) {
     tag = messageText.substring(3).trim();
   }
-  if (tag) return respondTo(event, tag, { recall: tag === '罷免' });
+  if (tag) return respondTo(event, tag);
 
   // 私訊、或在群組裡 @院長 → 找照片 / 用院長口吻回；群組裡其他閒聊不回
   if (event.source.type === 'user' || mentionedBot) return respondTo(event, messageText);
