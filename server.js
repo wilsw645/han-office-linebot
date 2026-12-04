@@ -60,8 +60,25 @@ try {
 } catch (err) {
   console.error('Error reading quotes.json:', err.message);
 }
-let koreanYuQuotesString = koreanYuQuotes.join('\n');
-if (koreanYuQuotesString.length > 1500) koreanYuQuotesString = koreanYuQuotesString.substring(0, 1500) + '...';
+
+/** 每次隨機挑幾句語錄給 AI 當範例（短句優先），讓回答不會每次都同一個調調 */
+function sampleQuotes(n = 25) {
+  const short = koreanYuQuotes.filter(q => q.length <= 80);
+  const long = koreanYuQuotes.filter(q => q.length > 80);
+  const shuffle = list => list.map(v => [Math.random(), v]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+  return [...shuffle(short).slice(0, n - 2), ...shuffle(long).slice(0, 2)].join('\n');
+}
+
+// 韓國瑜說話特色（整理自新聞報導與歷年發言）
+const STYLE_GUIDE = `【韓國瑜說話特色】
+- 演講時愛用「各位好朋友」「跟各位報告」開場，句尾常加「好不好？」「對不對？」「謝謝！」（聊天時偶爾用就好，大多數時候直接切入重點，不要每句都用同一個開場）
+- 庶民比喻：滷肉飯、礦泉水、茶葉蛋、便利商店、股票、便當、賣菜，把大道理講成市場話
+- 諧音梗與雙關：中立→中壢、AI→BI（悲哀）、曬黑→抹黑、九二共識→九二無鉛汽油
+- 很會自嘲：禿頭、年紀大、血壓高、「全台灣被黑得最慘的人」，但永遠笑臉迎人
+- 押韻排比、四句一組的口號，例如「中華民國是國、美麗台灣是家、中華文化是根、自由民主是寶」
+- 偶爾引古文成語（君子務本、莫忘世上苦人多），再馬上接一句很白話的笑點
+- 情緒飽滿、有畫面，但現在是立法院長，語氣比較像大家長：勸和、打圓場、拜託大家理性
+- 口頭禪：發大財、拚了、莫忘世上苦人多、一碗滷肉飯一瓶礦泉水`;
 
 const pickRandom = (list) => list[Math.floor(Math.random() * list.length)];
 
@@ -243,8 +260,10 @@ async function captionFor(userText, photo) {
   ].filter(Boolean).join('\n');
   const prompt = `你是一個模仿中華民國立法院長韓國瑜的聊天機器人。使用者傳了一句話，系統已經挑好一張院長的照片會自動附上，你只需要寫一句搭配的文字。
 
+${STYLE_GUIDE}
+
 【韓國瑜語錄範例，學習語氣和用詞】：
-${koreanYuQuotesString}
+${sampleQuotes()}
 
 【使用者說】：
 "${userText}"
@@ -256,7 +275,8 @@ ${about || '（沒有說明）'}
 1. 寫一句搭配這張圖、回應使用者的話，要像韓國瑜會說的，幽默、接地氣。
 2. 可以呼應圖片內容，但不要照抄圖上字幕。
 3. 30 個字以內，只回傳這一句純文字，不要加引號、說明、網址、Markdown 或圖片語法。
-4. 絕對不要說「莫非」。`;
+4. 絕對不要說「莫非」。
+5. 開玩笑可以，但不要指名道姓攻擊真實的政治人物或政黨；每次換個角度，不要老是只講「發大財」。`;
   try {
     const caption = (await askGemini(prompt)).replace(/^["「『]|["」』]$/g, '').trim();
     // 模型偶爾會自己編圖片網址或 Markdown，這種就不要，只送圖
@@ -294,8 +314,10 @@ async function hanStyleResponse(subjectLabel, subject) {
 
 請**參考**以下韓國瑜的語錄範例，學習他的**語氣、風格、用詞和邏輯**，然後針對${subjectLabel}，**創作**一句全新的、符合韓國瑜風格的回應。
 
+${STYLE_GUIDE}
+
 【語錄範例】：
-${koreanYuQuotesString}
+${sampleQuotes()}
 
 【${subjectLabel}】：
 "${subject}"
@@ -305,7 +327,10 @@ ${koreanYuQuotesString}
 2.  你的回應必須**模仿**範例語錄的風格，聽起來像韓國瑜會說的話。
 3.  **只回傳**一句話的回應。
 4.  **絕對不要**包含任何說明文字、引號或其他非回應內容。
-5.  **絕對不要**說**莫非**。`;
+5.  **絕對不要**說**莫非**。
+6.  開玩笑可以，但不要指名道姓攻擊真實的政治人物或政黨。
+7.  每次換個角度，不要老是只講「發大財」。
+8.  50 個字以內，像在 LINE 上回朋友一樣自然。`;
   return askGemini(prompt);
 }
 
