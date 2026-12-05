@@ -26,7 +26,8 @@ const GEMINI_MODELS = GEMINI_MODEL.split(',').map(m => m.trim()).filter(Boolean)
 // 設定 FALLBACK_API_KEY 才會啟用；換服務商就改 FALLBACK_API_URL / FALLBACK_MODEL
 const FALLBACK_API_KEY = process.env.FALLBACK_API_KEY || '';
 const FALLBACK_API_URL = process.env.FALLBACK_API_URL || 'https://api.groq.com/openai/v1/chat/completions';
-const FALLBACK_MODELS = (process.env.FALLBACK_MODEL || 'qwen/qwen3.8-27b')
+// Groq 每個模型各有自己的額度（每天 1000 次、每分鐘 8000 tokens），多放幾個就多幾份額度
+const FALLBACK_MODELS = (process.env.FALLBACK_MODEL || 'qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b')
   .split(',').map(m => m.trim()).filter(Boolean);
 // 照片網站語意搜尋的金鑰（Railway 上參照 hanoffice 的 SEARCH_API_KEY）
 const SEARCH_API_KEY = process.env.SEARCH_API_KEY || '';
@@ -62,11 +63,16 @@ try {
 }
 
 /** 每次隨機挑幾句語錄給 AI 當範例（短句優先），讓回答不會每次都同一個調調 */
-function sampleQuotes(n = 25) {
-  const short = koreanYuQuotes.filter(q => q.length <= 80);
-  const long = koreanYuQuotes.filter(q => q.length > 80);
-  const shuffle = list => list.map(v => [Math.random(), v]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
-  return [...shuffle(short).slice(0, n - 2), ...shuffle(long).slice(0, 2)].join('\n');
+// 範例只放短句：prompt 越短，免費額度（每分鐘 tokens）撐越多人
+function sampleQuotes(n = 12) {
+  const short = koreanYuQuotes.filter(q => q.length <= 50);
+  return short.map(v => [Math.random(), v]).sort((a, b) => a[0] - b[0]).slice(0, n).map(x => x[1]).join('\n');
+}
+
+/** AI 全部用完額度時的備案：直接回一句院長真的講過的話 */
+function fallbackQuote() {
+  const short = koreanYuQuotes.filter(q => q.length <= 40);
+  return pickRandom(short.length ? short : koreanYuQuotes);
 }
 
 // 韓國瑜說話特色（整理自新聞報導與歷年發言）
@@ -192,8 +198,18 @@ const EVENT_BUDGET_MS = 40000;
 const eventBudget = new AsyncLocalStorage();
 
 async function callGemini(model, prompt, signal) {
-  const result = await ai.models.generateContent({ model, contents: prompt, config: { abortSignal: signal } });
-  return (result.text || '').trim();
+  try {
+    const result = await ai.models.generateContent({ model, contents: prompt, config: { abortSignal: signal } });
+    return (result.text || '').trim();
+  } catch (err) {
+    const msg = String(err.message || '');
+    if (/"code":\s*429|RESOURCE_EXHAUSTED/.test(msg)) {
+      const delay = Number((msg.match(/"retryDelay":\s*"(\d+)s"/) || [])[1]);
+      // 每日額度用完：半小時後再試；每分鐘額度：照 Google 說的秒數
+      err.cooldownMs = /PerDay/i.test(msg) ? 30 * 60 * 1000 : (delay ? delay * 1000 : 60 * 1000);
+    }
+    throw err;
+  }
 }
 
 const toTaiwanChinese = require('opencc-js').Converter({ from: 'cn', to: 'twp' });
@@ -210,10 +226,19 @@ async function callFallback(model, prompt, signal) {
       ],
       temperature: 0.9,
       max_tokens: 400,
+      // gpt-oss 是推理模型：不調低的話 tokens 都花在思考，回答會是空的
+      ...(/gpt-oss/.test(model) ? { reasoning_effort: 'low', include_reasoning: false } : {}),
     }),
     signal,
   });
-  if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 100)}`);
+  if (!res.ok) {
+    const err = new Error(`${res.status} ${(await res.text()).slice(0, 100)}`);
+    if (res.status === 429) {
+      const after = Number(res.headers.get('retry-after'));
+      err.cooldownMs = Math.min(after > 0 ? after * 1000 : 60 * 1000, 30 * 60 * 1000);
+    }
+    throw err;
+  }
   const json = await res.json();
   const out = String(json.choices?.[0]?.message?.content || '');
   const clean = out.replace(/<think>[\s\S]*?<\/think>/g, '').trim(); // 有些推理模型會附思考過程
@@ -228,11 +253,15 @@ const AI_PROVIDERS = [
     : []),
 ];
 
+// 額度用完（429）的模型先跳過一陣子，不要每則訊息都去撞牆、拖慢回覆
+const cooldownUntil = new Map();
+
 async function askGemini(prompt) {
   const deadline = eventBudget.getStore()?.deadline ?? Date.now() + EVENT_BUDGET_MS;
   let lastError = new Error('No AI model available');
   for (let round = 0; round < 2; round++) {
     for (const provider of AI_PROVIDERS) {
+      if ((cooldownUntil.get(provider.name) || 0) > Date.now()) continue;
       const remaining = deadline - Date.now();
       if (remaining < 1500) throw new Error(`AI time budget exhausted (${lastError.message})`);
       const started = Date.now();
@@ -243,7 +272,12 @@ async function askGemini(prompt) {
         return answer;
       } catch (err) {
         lastError = err;
-        console.warn(`${provider.name} failed after ${Date.now() - started}ms: ${String(err.message).slice(0, 120)}`);
+        if (err.cooldownMs) {
+          cooldownUntil.set(provider.name, Date.now() + err.cooldownMs);
+          console.warn(`${provider.name} out of quota, skipping for ${Math.round(err.cooldownMs / 1000)}s`);
+        } else {
+          console.warn(`${provider.name} failed after ${Date.now() - started}ms: ${String(err.message).slice(0, 120)}`);
+        }
       }
     }
   }
@@ -330,11 +364,11 @@ ${about || '（沒有說明）'}
   try {
     const caption = (await askGemini(prompt)).replace(/^["「『]|["」』]$/g, '').trim();
     // 模型偶爾會自己編圖片網址或 Markdown，這種就不要，只送圖
-    if (!caption || /https?:|!\[|\]\(|www\./i.test(caption) || caption.length > 120) return '';
+    if (!caption || /https?:|!\[|\]\(|www\./i.test(caption) || caption.length > 120) return fallbackQuote();
     return caption;
   } catch (err) {
-    console.error('Caption failed:', err.message);
-    return '';
+    console.error('Caption failed, using a quote instead:', String(err.message).slice(0, 120));
+    return fallbackQuote();
   }
 }
 
@@ -355,7 +389,7 @@ async function respondTo(event, query) {
   } catch (err) {
     console.error(`Gemini response failed for "${query}":`, err.message);
   }
-  return reply(event, text(`院長沒有在跟你${query}的啦！`));
+  return reply(event, text(fallbackQuote()));
 }
 
 /** 用 Gemini 模仿院長風格回一句話。 */
