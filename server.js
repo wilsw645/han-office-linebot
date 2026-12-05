@@ -149,17 +149,39 @@ function hbdMessages() {
   return [text(HBD_STATEMENT), hbdVideoMessage()];
 }
 
-// 節日影片：打到生日、聖誕相關的話就傳（私訊、群組都會；前面加不加「院長」都可以）
+// 節日影片：打到生日、聖誕相關的話就傳一句祝福加影片（私訊直接打；群組要先打「院長」或 @院長）
 const HOLIDAY_VIDEOS = [
-  { name: 'birthday', test: t => /(今天|今日|我|他|她|誰|你|妳).{0,3}生日|生日快樂|happy\s*birthday/i.test(t) },
-  { name: 'xmas', test: t => /聖誕|耶誕|merry\s*(christmas|x'?mas)|^x'?mas[!！]*$/i.test(t) },
+  {
+    name: 'birthday',
+    test: t => /(今天|今日|我|他|她|誰|你|妳).{0,3}生日|生日快樂|happy\s*birthday/i.test(t),
+    greetings: [
+      '生日快樂！院長在這裡帶頭鼓掌，祝你年年發光、天天好運 🎂',
+      '壽星最大！祝你身體健康、頭髮茂密，血壓比院長穩 🎉',
+      '生日快樂！今天你就是議場的主角，全場起立鼓掌好不好？👏',
+      '祝你生日快樂，吃蛋糕不怕胖，許願通通過三讀！🎂',
+      '又長大一歲啦！院長祝你心想事成，跟我的頭一樣閃閃發亮 ✨',
+    ],
+  },
+  {
+    name: 'xmas',
+    test: t => /聖誕|耶誕|merry\s*(christmas|x'?mas)|^x'?mas[!！]*$/i.test(t),
+    greetings: [
+      '聖誕快樂！院長的光頭今晚兼差當聖誕燈，祝你平安喜樂 🎄',
+      'Merry Christmas！祝你今年收到的禮物比預算還多 🎁',
+      '聖誕快樂！願你的襪子裝滿好運，煩惱通通退回重審 🎅',
+      '祝大家聖誕快樂，平安夜吃飽睡好，明天繼續發大光 ✨',
+      '聖誕老公公跟院長一樣都很忙，但祝福一定準時送到 🎄',
+    ],
+  },
 ];
 
-/** 回傳要傳的影片名稱（birthday / xmas），沒有就 null；太長的句子不算，免得聊天中順口提到也傳 */
-function holidayVideoFor(messageText) {
+/** 回傳要傳的節日（含祝福語清單），沒有就 null；太長的句子不算，免得聊天中順口提到也傳 */
+function holidayFor(messageText, source, mentionedBot) {
+  const hasTitle = /^院長[，,\s]*/.test(messageText);
+  if (source.type !== 'user' && !hasTitle && !mentionedBot) return null; // 群組要叫院長
   const t = messageText.replace(/^院長[，,\s]*/, '').trim();
   if (!t || [...t].length > 20) return null;
-  return HOLIDAY_VIDEOS.find(v => v.test(t))?.name || null;
+  return HOLIDAY_VIDEOS.find(v => v.test(t)) || null;
 }
 
 function mediaVideoMessage(name) {
@@ -569,10 +591,10 @@ async function handleEvent(event) {
   if (isHbdRequest(messageText, event.source, mentionedBot)) {
     return reply(event, hbdMessages());
   }
-  const holidayVideo = holidayVideoFor(messageText);
-  if (holidayVideo) {
-    console.log(`Sending ${holidayVideo} video`);
-    return reply(event, mediaVideoMessage(holidayVideo));
+  const holiday = holidayFor(messageText, event.source, mentionedBot);
+  if (holiday) {
+    console.log(`Sending ${holiday.name} greeting and video`);
+    return reply(event, [text(pickRandom(holiday.greetings)), mediaVideoMessage(holiday.name)]);
   }
 
   let tag = null;
