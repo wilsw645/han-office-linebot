@@ -365,14 +365,35 @@ function recallReply(keys) {
   return null;
 }
 
+/** 照片網站上的句子表（重新部署也不會不見）；連不上就只用記憶體裡的 */
+async function replyStore(pathname, body) {
+  if (!SEARCH_API_KEY) return null;
+  const res = await fetch(new URL(pathname, photoBaseUrl), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': SEARCH_API_KEY },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!res.ok) throw new Error(`Reply store responded ${res.status}`);
+  return res.json();
+}
+
 /** 先問 AI；成功就記下來，失敗就從用過的句子挑，都沒有才丟錯（呼叫端改回院長語錄） */
 async function askWithMemory(keys, generate) {
   try {
     const answer = await generate();
     rememberReply(keys, answer);
+    replyStore('/api/bot-replies', { keys, answer }).catch(e => console.error('Saving reply failed:', e.message));
     return answer;
   } catch (err) {
-    const recalled = recallReply(keys);
+    let recalled = null;
+    try {
+      const stored = await replyStore('/api/bot-replies/recall', { keys });
+      if (stored?.answer) recalled = { answer: stored.answer, from: `${stored.from}, saved table` };
+    } catch (e) {
+      console.error('Reply table unavailable:', e.message);
+    }
+    recalled ||= recallReply(keys);
     if (!recalled) throw err;
     console.log(`AI unavailable, reused a past reply (${recalled.from})`);
     return recalled.answer;
