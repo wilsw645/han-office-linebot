@@ -149,6 +149,27 @@ function hbdMessages() {
   return [text(HBD_STATEMENT), hbdVideoMessage()];
 }
 
+// 節日影片：打到生日、聖誕相關的話就傳（私訊、群組都會；前面加不加「院長」都可以）
+const HOLIDAY_VIDEOS = [
+  { name: 'birthday', test: t => /(今天|今日|我|他|她|誰|你|妳).{0,3}生日|生日快樂|happy\s*birthday/i.test(t) },
+  { name: 'xmas', test: t => /聖誕|耶誕|merry\s*(christmas|x'?mas)|^x'?mas[!！]*$/i.test(t) },
+];
+
+/** 回傳要傳的影片名稱（birthday / xmas），沒有就 null；太長的句子不算，免得聊天中順口提到也傳 */
+function holidayVideoFor(messageText) {
+  const t = messageText.replace(/^院長[，,\s]*/, '').trim();
+  if (!t || [...t].length > 20) return null;
+  return HOLIDAY_VIDEOS.find(v => v.test(t))?.name || null;
+}
+
+function mediaVideoMessage(name) {
+  return {
+    type: 'video',
+    originalContentUrl: `${photoBaseUrl}/media/${name}.mp4`,
+    previewImageUrl: `${photoBaseUrl}/media/${name}-preview.jpg`,
+  };
+}
+
 function hbdVideoMessage() {
   return {
     type: 'video',
@@ -547,6 +568,11 @@ async function handleEvent(event) {
   }
   if (isHbdRequest(messageText, event.source, mentionedBot)) {
     return reply(event, hbdMessages());
+  }
+  const holidayVideo = holidayVideoFor(messageText);
+  if (holidayVideo) {
+    console.log(`Sending ${holidayVideo} video`);
+    return reply(event, mediaVideoMessage(holidayVideo));
   }
 
   let tag = null;
