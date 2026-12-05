@@ -64,9 +64,9 @@ try {
 
 /** 每次隨機挑幾句語錄給 AI 當範例（短句優先），讓回答不會每次都同一個調調 */
 // 範例只放短句：prompt 越短，免費額度（每分鐘 tokens）撐越多人
-function sampleQuotes(n = 12) {
+function sampleQuotes(n = 8) {
   const short = koreanYuQuotes.filter(q => q.length <= 50);
-  return short.map(v => [Math.random(), v]).sort((a, b) => a[0] - b[0]).slice(0, n).map(x => x[1]).join('\n');
+  return short.map(v => [Math.random(), v]).sort((a, b) => a[0] - b[0]).slice(0, n).map(x => x[1]).join('／');
 }
 
 /** AI 全部用完額度時的備案：直接回一句院長真的講過的話 */
@@ -76,15 +76,14 @@ function fallbackQuote() {
 }
 
 // 韓國瑜說話特色（整理自新聞報導與歷年發言）
-const STYLE_GUIDE = `【韓國瑜說話特色】
-- 演講時愛用「各位好朋友」「跟各位報告」開場，句尾常加「好不好？」「對不對？」「謝謝！」（聊天時偶爾用就好，大多數時候直接切入重點，不要每句都用同一個開場）
-- 庶民比喻：滷肉飯、礦泉水、茶葉蛋、便利商店、股票、便當、賣菜，把大道理講成市場話
-- 諧音梗與雙關：中立→中壢、AI→BI（悲哀）、曬黑→抹黑、九二共識→九二無鉛汽油
-- 很會自嘲：禿頭、年紀大、血壓高、「全台灣被黑得最慘的人」，但永遠笑臉迎人
-- 押韻排比、四句一組的口號，例如「中華民國是國、美麗台灣是家、中華文化是根、自由民主是寶」
-- 偶爾引古文成語（君子務本、莫忘世上苦人多），再馬上接一句很白話的笑點
-- 情緒飽滿、有畫面，但現在是立法院長，語氣比較像大家長：勸和、打圓場、拜託大家理性
-- 口頭禪：發大財、拚了、莫忘世上苦人多、一碗滷肉飯一瓶礦泉水`;
+// 每次隨機給一個比喻題材，避免 AI 每句都講滷肉飯
+const METAPHORS = ['菜市場賣菜', '茶葉蛋', '便利商店', '股票漲跌', '礦泉水', '夜市', '高雄港', '颱風天', '選舉開票',
+  '便當', '廟口拜拜', '手搖飲', '計程車', '泡澡的塞子', '下棋', '麻將', '禿頭反光', '血壓計', '月亮', '摩天輪'];
+
+function styleGuide() {
+  const ending = Math.random() < 0.3 ? '這句可以用「好不好？」或「對不對？」收尾。' : '這句不要用「好不好？」「對不對？」收尾。';
+  return `【院長說話特色】庶民比喻、諧音梗（中立→中壢、AI→BI悲哀、曬黑→抹黑）、自嘲禿頭和血壓、押韻口號、古文後面馬上接白話笑點；現在是立法院長，語氣像打圓場的大家長。這次如果要用比喻，就用「${pickRandom(METAPHORS)}」，不要提滷肉飯。${ending}別用「各位好朋友」開場。`;
+}
 
 const pickRandom = (list) => list[Math.floor(Math.random() * list.length)];
 
@@ -332,40 +331,78 @@ async function findPhotos(query) {
 }
 
 /** 請 Gemini 幫挑好的圖配一句院長口吻的話；失敗回空字串（只送圖）。 */
+// ---------------------------------------------------------------------------
+// AI 額度用完時的備案：從之前 AI 寫過的句子挑一句（先找同一句話的，再從最近的句子挑）
+// ---------------------------------------------------------------------------
+const PER_KEY_MAX = 5;
+const RECENT_MAX = 300;
+const KEY_MAX = 3000;
+const usedReplies = new Map(); // key -> [句子]
+const recentReplies = [];
+
+const normalizeKey = s => String(s).toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+
+function rememberReply(keys, answer) {
+  for (const key of keys) {
+    let list = usedReplies.get(key);
+    if (!list) {
+      if (usedReplies.size >= KEY_MAX) usedReplies.delete(usedReplies.keys().next().value); // 丟掉最舊的
+      usedReplies.set(key, (list = []));
+    }
+    if (!list.includes(answer)) list.push(answer);
+    if (list.length > PER_KEY_MAX) list.shift();
+  }
+  recentReplies.push(answer);
+  if (recentReplies.length > RECENT_MAX) recentReplies.shift();
+}
+
+function recallReply(keys) {
+  for (const key of keys) {
+    const list = usedReplies.get(key);
+    if (list?.length) return { answer: pickRandom(list), from: 'same message' };
+  }
+  if (recentReplies.length) return { answer: pickRandom(recentReplies), from: 'recent replies' };
+  return null;
+}
+
+/** 先問 AI；成功就記下來，失敗就從用過的句子挑，都沒有才丟錯（呼叫端改回院長語錄） */
+async function askWithMemory(keys, generate) {
+  try {
+    const answer = await generate();
+    rememberReply(keys, answer);
+    return answer;
+  } catch (err) {
+    const recalled = recallReply(keys);
+    if (!recalled) throw err;
+    console.log(`AI unavailable, reused a past reply (${recalled.from})`);
+    return recalled.answer;
+  }
+}
+
 async function captionFor(userText, photo) {
   if (!CAPTIONS_ENABLED) return '';
   const tags = (() => {
     try { return [...JSON.parse(photo.tags || '[]'), ...JSON.parse(photo.ai_tags || '[]')]; } catch { return []; }
   })();
   const about = [
-    photo.ai_text ? `圖上字幕：「${photo.ai_text}」` : '',
-    photo.ai_description ? `畫面：${photo.ai_description}` : '',
-    tags.length ? `標籤：${[...new Set(tags)].join('、')}` : '',
-  ].filter(Boolean).join('\n');
-  const prompt = `你是一個模仿中華民國立法院長韓國瑜的聊天機器人。使用者傳了一句話，系統已經挑好一張院長的照片會自動附上，你只需要寫一句搭配的文字。
-
-${STYLE_GUIDE}
-
-【韓國瑜語錄範例，學習語氣和用詞】：
-${sampleQuotes()}
-
-【使用者說】：
-"${userText}"
-
-【系統挑好的照片內容】：
-${about || '（沒有說明）'}
-
-【指示】：
-1. 寫一句搭配這張圖、回應使用者的話，要像韓國瑜會說的，幽默、接地氣。
-2. 可以呼應圖片內容，但不要照抄圖上字幕。
-3. 30 個字以內，只回傳這一句純文字，不要加引號、說明、網址、Markdown 或圖片語法。
-4. 絕對不要說「莫非」。
-5. 開玩笑可以，但不要指名道姓攻擊真實的政治人物或政黨；每次換個角度，不要老是只講「發大財」。`;
+    photo.ai_text ? `字幕「${String(photo.ai_text).slice(0, 60)}」` : '',
+    photo.ai_description ? `畫面：${String(photo.ai_description).slice(0, 80)}` : '',
+    tags.length ? `標籤：${[...new Set(tags)].slice(0, 8).join('、')}` : '',
+  ].filter(Boolean).join('；');
+  const prompt = `扮演立法院長韓國瑜，用他的口吻幫一張已附上的照片寫一句配圖文字，回應使用者（30 字內）。
+${styleGuide()}
+語錄參考：${sampleQuotes()}
+使用者說：「${userText}」
+照片：${about || '（沒有說明）'}
+規則：呼應照片但別抄字幕；只輸出那一句純文字，不加引號、網址或 Markdown；不說「莫非」；不攻擊真實政治人物或政黨；別老講「發大財」。`;
   try {
-    const caption = (await askGemini(prompt)).replace(/^["「『]|["」』]$/g, '').trim();
-    // 模型偶爾會自己編圖片網址或 Markdown，這種就不要，只送圖
-    if (!caption || /https?:|!\[|\]\(|www\./i.test(caption) || caption.length > 120) return fallbackQuote();
-    return caption;
+    const keys = [`cap|${normalizeKey(userText)}|${photo.id ?? photo.filename}`, `msg|${normalizeKey(userText)}`];
+    return await askWithMemory(keys, async () => {
+      const caption = (await askGemini(prompt)).replace(/^["「『]|["」』]$/g, '').trim();
+      // 模型偶爾會自己編圖片網址或 Markdown，這種不要（也不存）
+      if (!caption || /https?:|!\[|\]\(|www\./i.test(caption) || caption.length > 120) throw new Error('unusable caption');
+      return caption;
+    });
   } catch (err) {
     console.error('Caption failed, using a quote instead:', String(err.message).slice(0, 120));
     return fallbackQuote();
@@ -394,28 +431,12 @@ async function respondTo(event, query) {
 
 /** 用 Gemini 模仿院長風格回一句話。 */
 async function hanStyleResponse(subjectLabel, subject) {
-  const prompt = `你是一個模仿中華民國立法院長韓國瑜的聊天機器人。
-
-請**參考**以下韓國瑜的語錄範例，學習他的**語氣、風格、用詞和邏輯**，然後針對${subjectLabel}，**創作**一句全新的、符合韓國瑜風格的回應。
-
-${STYLE_GUIDE}
-
-【語錄範例】：
-${sampleQuotes()}
-
-【${subjectLabel}】：
-"${subject}"
-
-【重要指示】：
-1.  你的回應必須針對${subjectLabel}「${subject}」。
-2.  你的回應必須**模仿**範例語錄的風格，聽起來像韓國瑜會說的話。
-3.  **只回傳**一句話的回應。
-4.  **絕對不要**包含任何說明文字、引號或其他非回應內容。
-5.  **絕對不要**說**莫非**。
-6.  開玩笑可以，但不要指名道姓攻擊真實的政治人物或政黨。
-7.  每次換個角度，不要老是只講「發大財」。
-8.  50 個字以內，像在 LINE 上回朋友一樣自然。`;
-  return askGemini(prompt);
+  const prompt = `扮演立法院長韓國瑜，針對${subjectLabel}回一句話（50 字內，像 LINE 聊天一樣自然）。
+${styleGuide()}
+語錄參考：${sampleQuotes()}
+${subjectLabel}：「${subject}」
+規則：要回應「${subject}」；只輸出那一句話，不加引號或說明；不說「莫非」；不攻擊真實政治人物或政黨；別老講「發大財」。`;
+  return askWithMemory([`msg|${normalizeKey(subject)}`], () => askGemini(prompt));
 }
 
 // ---------------------------------------------------------------------------
