@@ -120,7 +120,35 @@ async function fetchPhotosSafe(search) {
  * 把照片變成 LINE 圖片訊息。
  * 一律走照片網站的 /thumb 轉成 JPEG：LINE 原圖上限 10MB、預覽圖上限 1MB，且不支援 webp。
  */
-// 生日影片：加好友時自動傳，打「院長 HBD」再傳一次（檔案放在照片網站的 /media）
+// HBD 聖歌影片：加好友時自動傳，打「HBD」再傳一次（群組要打「院長 HBD」）；檔案放在照片網站的 /media
+const HBD_STATEMENT = `⚠️ HBD 團隊嚴重聲明 ⚠️
+HBD 團隊全名叫做 Holy Bald Daniel
+
+意思是神聖禿頭韓國瑜
+這是我們韓家軍最正統的組織
+
+然而近年來有人打著 HBD 團隊的名號進行活動
+因此本團隊須嚴正駁斥
+
+HBD 團隊秉著韓家軍的精神，散播韓總福音
+至今已經努力耕耘多年，感召許多迷途的羔羊
+
+我們相信，跟隨韓總的指引的方向，他的神聖禿頭會照亮我們的道路，為我們帶來光明的未來
+現在迷失的人們！回頭是岸！禿頭是光！立刻加入正統 HBD 團隊！
+在此送上 HBD 團隊聖歌，建議打開聲音欣賞，聽完法喜充滿，醍醐灌頂`;
+
+/** 私訊打「HBD」就算；群組裡要「院長 HBD」或 @院長 HBD */
+function isHbdRequest(messageText, source, mentionedBot) {
+  const hbd = /^hbd[!！]*$/i;
+  const withTitle = /^院長[，,\s]*hbd[!！]*$/i;
+  if (withTitle.test(messageText) || (mentionedBot && hbd.test(messageText))) return true;
+  return source.type === 'user' && hbd.test(messageText);
+}
+
+function hbdMessages() {
+  return [text(HBD_STATEMENT), hbdVideoMessage()];
+}
+
 function hbdVideoMessage() {
   return {
     type: 'video',
@@ -484,7 +512,7 @@ async function handleEvent(event) {
   // 加好友（或解除封鎖）→ 傳生日影片
   if (event.type === 'follow') {
     console.log(`Follow from ${describeSource(event.source)}`);
-    const messages = [hbdVideoMessage()];
+    const messages = hbdMessages();
     try {
       const card = await memberCardMessage(event.source);
       if (card) messages.push(text('歡迎加入！這是你的院長室會員卡 👇'), card);
@@ -517,8 +545,8 @@ async function handleEvent(event) {
   if (/^院長[，,\s]*會員卡$/.test(messageText) || (mentionedBot && messageText === '會員卡')) {
     return handleMemberCard(event);
   }
-  if (/^院長[，,\s]*hbd[!！]*$/i.test(messageText) || (mentionedBot && /^hbd[!！]*$/i.test(messageText))) {
-    return reply(event, hbdVideoMessage());
+  if (isHbdRequest(messageText, event.source, mentionedBot)) {
+    return reply(event, hbdMessages());
   }
 
   let tag = null;
